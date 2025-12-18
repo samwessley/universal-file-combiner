@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.pyc
+.DS_Store
+
+# Do not commit financial/source data files
+*.xlsx
+*.xlsm
+*.zip
+
+# Common outputs
+combined_*.xlsx
+
