@@ -26,6 +26,7 @@ from openpyxl.worksheet.worksheet import Worksheet
 
 ALLOWED_EXCEL_SUFFIXES = {".xlsx", ".xlsm"}
 EXCEL_TEMP_PREFIX = "~$"
+EXCEL_MAX_ROWS = 1_048_576
 
 
 @dataclass(frozen=True)
@@ -105,21 +106,39 @@ def safe_extract_zip(zip_bytes: bytes, dest_dir: Path) -> None:
                 dst.write(src.read())
 
 
-def load_sheet(path: Path, *, sheet_name: Optional[str], data_only: bool) -> Tuple[openpyxl.Workbook, Worksheet]:
+def _load_workbook(path: Path, *, data_only: bool) -> openpyxl.Workbook:
     try:
-        wb = openpyxl.load_workbook(path, data_only=data_only, read_only=False)
+        return openpyxl.load_workbook(path, data_only=data_only, read_only=False)
     except zipfile.BadZipFile as e:
         raise ValueError(
             f"{path.name}: not a valid Excel workbook (file is not a zip container). "
             "Re-export as .xlsx or .xlsm and try again."
         ) from e
+
+
+def _iter_source_sheets(wb: openpyxl.Workbook, *, sheet_name: Optional[str]) -> List[Worksheet]:
+    """
+    - If sheet_name is provided: return that sheet
+    - Else: return all sheets left-to-right in workbook order
+    """
+    if sheet_name:
+        if sheet_name not in wb.sheetnames:
+            raise ValueError(f"sheet '{sheet_name}' not found. Available: {wb.sheetnames}")
+        return [wb[sheet_name]]
+    return [wb[name] for name in wb.sheetnames]
+
+
+def load_sheet(path: Path, *, sheet_name: Optional[str], data_only: bool) -> Tuple[openpyxl.Workbook, Worksheet]:
+    """
+    Backwards-compatible helper: return a single worksheet
+    (specified sheet_name, otherwise the first sheet).
+    """
+    wb = _load_workbook(path, data_only=data_only)
     if sheet_name:
         if sheet_name not in wb.sheetnames:
             raise ValueError(f"{path.name}: sheet '{sheet_name}' not found. Available: {wb.sheetnames}")
-        ws = wb[sheet_name]
-    else:
-        ws = wb[wb.sheetnames[0]]
-    return wb, ws
+        return wb, wb[sheet_name]
+    return wb, wb[wb.sheetnames[0]]
 
 
 def _cell_has_value(v: object) -> bool:
@@ -336,12 +355,17 @@ def sort_input_files_by_date(
         d = _period_from_filename(f)
         if d is None:
             try:
-                wb, ws = load_sheet(f, sheet_name=sheet_name, data_only=data_only)
-                d = _earliest_date_in_sheet(
-                    ws,
-                    header_scan_rows=header_scan_rows,
-                    header_row_override=header_row_override,
-                )
+                wb = _load_workbook(f, data_only=data_only)
+                best: Optional[_dt.date] = None
+                for ws in _iter_source_sheets(wb, sheet_name=sheet_name):
+                    dd = _earliest_date_in_sheet(
+                        ws,
+                        header_scan_rows=header_scan_rows,
+                        header_row_override=header_row_override,
+                    )
+                    if dd is not None:
+                        best = dd if best is None else min(best, dd)
+                d = best
                 wb.close()
             except Exception:
                 d = None
@@ -359,47 +383,68 @@ def _combine_raw_stack_workbook(
     data_only: bool,
 ) -> Workbook:
     out_wb = Workbook()
-    combined = out_wb.active
-    combined.title = "Combined_Raw"
+    taken: set[str] = set()
 
-    taken: set[str] = {combined.title}
+    sheet_idx = 1
+    combined = out_wb.active
+    combined.title = "Combined_Raw_1"
+    taken.add(combined.title)
     out_row = 1
 
+    def new_output_sheet() -> None:
+        nonlocal combined, out_row, sheet_idx
+        sheet_idx += 1
+        combined = out_wb.create_sheet(title=_sanitize_sheet_name(f"Combined_Raw_{sheet_idx}", taken))
+        out_row = 1
+
     for f in input_files:
-        wb, ws = load_sheet(f, sheet_name=options.sheet_name, data_only=data_only)
+        wb = _load_workbook(f, data_only=data_only)
+        for ws in _iter_source_sheets(wb, sheet_name=options.sheet_name):
+            max_c = ws.max_column or 1
+            last_r = _last_nonempty_row(ws, max_c)
+            last_c = _last_nonempty_col(ws, last_r)
 
-        max_c = ws.max_column or 1
-        last_r = _last_nonempty_row(ws, max_c)
-        last_c = _last_nonempty_col(ws, last_r)
+            remaining = last_r
+            src_row = 1
+            while remaining > 0:
+                space = EXCEL_MAX_ROWS - out_row + 1
+                if space <= 0:
+                    new_output_sheet()
+                    space = EXCEL_MAX_ROWS - out_row + 1
+                chunk = min(space, remaining)
+                _copy_range_values(
+                    src_ws=ws,
+                    dst_ws=combined,
+                    src_min_row=src_row,
+                    src_max_row=src_row + chunk - 1,
+                    src_min_col=1,
+                    src_max_col=last_c,
+                    dst_start_row=out_row,
+                    dst_start_col=1,
+                )
+                out_row += chunk
+                src_row += chunk
+                remaining -= chunk
+                if remaining > 0 and out_row > EXCEL_MAX_ROWS:
+                    new_output_sheet()
 
-        _copy_range_values(
-            src_ws=ws,
-            dst_ws=combined,
-            src_min_row=1,
-            src_max_row=last_r,
-            src_min_col=1,
-            src_max_col=last_c,
-            dst_start_row=out_row,
-            dst_start_col=1,
-        )
-        out_row += last_r
-
-        if options.include_source_sheets:
-            name = _sanitize_sheet_name(f.stem, taken)
-            dst = out_wb.create_sheet(title=name)
-            _copy_range_values(
-                src_ws=ws,
-                dst_ws=dst,
-                src_min_row=1,
-                src_max_row=last_r,
-                src_min_col=1,
-                src_max_col=last_c,
-                dst_start_row=1,
-                dst_start_col=1,
-            )
-
+            if options.include_source_sheets:
+                name = _sanitize_sheet_name(f"{f.stem} - {ws.title}", taken)
+                dst = out_wb.create_sheet(title=name)
+                _copy_range_values(
+                    src_ws=ws,
+                    dst_ws=dst,
+                    src_min_row=1,
+                    src_max_row=last_r,
+                    src_min_col=1,
+                    src_max_col=last_c,
+                    dst_start_row=1,
+                    dst_start_col=1,
+                )
         wb.close()
 
+    if sheet_idx == 1:
+        combined.title = "Combined_Raw"
     return out_wb
 
 
@@ -415,80 +460,94 @@ def _combine_table_union_workbook(
     file_rows: List[Tuple[Path, List[Dict[str, object]]]] = []
 
     for f in input_files:
-        wb, ws = load_sheet(f, sheet_name=options.sheet_name, data_only=data_only)
-
-        max_c = ws.max_column or 1
-        last_r = _last_nonempty_row(ws, max_c)
-        last_c = _last_nonempty_col(ws, last_r)
-
-        det = (
-            HeaderDetection(header_row=options.header_row, header_min_col=1, header_max_col=last_c)
-            if options.header_row
-            else _detect_header_row(ws, scan_rows=options.header_scan_rows)
-        )
-
-        headers: List[object] = [ws.cell(det.header_row, c).value for c in range(1, last_c + 1)]
-
-        col_keys: List[str] = []
-        for idx, h in enumerate(headers, start=1):
-            norm = _normalize_header(h)
-            key = norm if norm else f"__col{idx}"
-            col_keys.append(key)
-            if key not in key_to_display:
-                key_to_display[key] = h if _cell_has_value(h) else f"Column {idx}"
-            if key not in master_keys:
-                master_keys.append(key)
-
-        rows_out: List[Dict[str, object]] = []
-        for r in range(det.header_row + 1, last_r + 1):
-            row_dict: Dict[str, object] = {}
-            any_val = False
-            for c in range(1, last_c + 1):
-                v = ws.cell(r, c).value
-                if _cell_has_value(v):
-                    any_val = True
-                row_dict[col_keys[c - 1]] = v
-            if any_val:
-                rows_out.append(row_dict)
-
-        file_rows.append((f, rows_out))
-        wb.close()
-
-    out_wb = Workbook()
-    combined = out_wb.active
-    combined.title = "Combined_Table"
-    taken: set[str] = {combined.title}
-
-    for c, key in enumerate(master_keys, start=1):
-        combined.cell(1, c, value=key_to_display.get(key, key))
-
-    out_row = 2
-    for f, rows in file_rows:
-        for row in rows:
-            for c, key in enumerate(master_keys, start=1):
-                combined.cell(out_row, c, value=row.get(key))
-            out_row += 1
-
-        if options.include_source_sheets:
-            wb, ws = load_sheet(f, sheet_name=options.sheet_name, data_only=data_only)
+        wb = _load_workbook(f, data_only=data_only)
+        for ws in _iter_source_sheets(wb, sheet_name=options.sheet_name):
             max_c = ws.max_column or 1
             last_r = _last_nonempty_row(ws, max_c)
             last_c = _last_nonempty_col(ws, last_r)
 
-            name = _sanitize_sheet_name(f.stem, taken)
-            dst = out_wb.create_sheet(title=name)
-            _copy_range_values(
-                src_ws=ws,
-                dst_ws=dst,
-                src_min_row=1,
-                src_max_row=last_r,
-                src_min_col=1,
-                src_max_col=last_c,
-                dst_start_row=1,
-                dst_start_col=1,
+            det = (
+                HeaderDetection(header_row=options.header_row, header_min_col=1, header_max_col=last_c)
+                if options.header_row
+                else _detect_header_row(ws, scan_rows=options.header_scan_rows)
             )
+
+            headers: List[object] = [ws.cell(det.header_row, c).value for c in range(1, last_c + 1)]
+
+            col_keys: List[str] = []
+            for idx, h in enumerate(headers, start=1):
+                norm = _normalize_header(h)
+                key = norm if norm else f"__col{idx}"
+                col_keys.append(key)
+                if key not in key_to_display:
+                    key_to_display[key] = h if _cell_has_value(h) else f"Column {idx}"
+                if key not in master_keys:
+                    master_keys.append(key)
+
+            rows_out: List[Dict[str, object]] = []
+            for r in range(det.header_row + 1, last_r + 1):
+                row_dict: Dict[str, object] = {}
+                any_val = False
+                for c in range(1, last_c + 1):
+                    v = ws.cell(r, c).value
+                    if _cell_has_value(v):
+                        any_val = True
+                    row_dict[col_keys[c - 1]] = v
+                if any_val:
+                    rows_out.append(row_dict)
+
+            file_rows.append((Path(f"{f.name}::{ws.title}"), rows_out))
+        wb.close()
+
+    out_wb = Workbook()
+    taken: set[str] = set()
+    sheet_idx = 1
+    combined = out_wb.active
+    combined.title = "Combined_Table_1"
+    taken.add(combined.title)
+
+    def write_header(ws_out: Worksheet) -> None:
+        for c, key in enumerate(master_keys, start=1):
+            ws_out.cell(1, c, value=key_to_display.get(key, key))
+
+    write_header(combined)
+
+    out_row = 2
+    for _id, rows in file_rows:
+        for row in rows:
+            if out_row > EXCEL_MAX_ROWS:
+                sheet_idx += 1
+                combined = out_wb.create_sheet(title=_sanitize_sheet_name(f"Combined_Table_{sheet_idx}", taken))
+                write_header(combined)
+                out_row = 2
+            for c, key in enumerate(master_keys, start=1):
+                combined.cell(out_row, c, value=row.get(key))
+            out_row += 1
+
+    if options.include_source_sheets:
+        # Add each input sheet as its own output tab for auditing.
+        for f in input_files:
+            wb = _load_workbook(f, data_only=data_only)
+            for ws in _iter_source_sheets(wb, sheet_name=options.sheet_name):
+                max_c = ws.max_column or 1
+                last_r = _last_nonempty_row(ws, max_c)
+                last_c = _last_nonempty_col(ws, last_r)
+                name = _sanitize_sheet_name(f"{f.stem} - {ws.title}", taken)
+                dst = out_wb.create_sheet(title=name)
+                _copy_range_values(
+                    src_ws=ws,
+                    dst_ws=dst,
+                    src_min_row=1,
+                    src_max_row=last_r,
+                    src_min_col=1,
+                    src_max_col=last_c,
+                    dst_start_row=1,
+                    dst_start_col=1,
+                )
             wb.close()
 
+    if sheet_idx == 1:
+        combined.title = "Combined_Table"
     return out_wb
 
 

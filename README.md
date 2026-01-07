@@ -44,6 +44,13 @@ The notebook calls the same function as the CLI/UI (`gl_combiner.combine_to_byte
 - **raw-stack (default)**: Copies each input sheet’s used range as-is into one combined sheet (`Combined_Raw`), stacked top-to-bottom. This is the safest mode when formats differ a lot.
 - **table-union**: Attempts to detect the header row in each file, unions the columns across files, and appends rows into one normalized table (`Combined_Table`). Missing columns are left blank.
 
+### Multiple tabs + Excel row limits
+
+- If an input workbook has **multiple sheets/tabs**, they are combined **left-to-right** (tab order), then the combiner moves to the next file.
+- The output fills **as many rows as possible per output sheet**. If the combined data exceeds Excel’s max row limit (1,048,576), it automatically continues in a new output sheet:
+  - `Combined_Raw`, `Combined_Raw_2`, `Combined_Raw_3`, …
+  - `Combined_Table`, `Combined_Table_2`, `Combined_Table_3`, …
+
 ### Ordering (earliest first)
 
 Inputs are combined in **chronological order** by default:

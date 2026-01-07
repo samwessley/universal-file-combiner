@@ -26,7 +26,7 @@ def main() -> int:
         default="raw-stack",
         help="How to combine files. raw-stack is safest for preserving all rows exactly.",
     )
-    parser.add_argument("--sheet", help="Sheet name to read from each workbook (default: first sheet).")
+    parser.add_argument("--sheet", help="Sheet name to read from each workbook (default: ALL sheets left-to-right).")
     parser.add_argument(
         "--keep-formulas",
         action="store_true",
